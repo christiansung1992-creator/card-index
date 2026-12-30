@@ -55,7 +55,7 @@ input:focus-visible, select:focus-visible, .btn:focus-visible, button:focus-visi
 .toolbar { display: flex; gap: 8px; margin-bottom: 8px; }
 .toolbar select { flex: 1; } .toolbar .btn { flex: 0 0 auto; }
 .searchbar { display: flex; gap: 8px; margin-bottom: 8px; }
-.searchbar input.num { flex: 0 0 72px; width: 72px; }
+.searchbar .game-pick { flex: 0 0 118px; }
 .searchbar .btn { flex: 0 0 auto; }
 .status { padding: 8px 2px; min-height: 20px; font-size: 14px; }
 
@@ -76,6 +76,7 @@ input:focus-visible, select:focus-visible, .btn:focus-visible, button:focus-visi
   color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .card-img { position: relative; aspect-ratio: 63 / 88; width: 100%; border-radius: 6px; overflow: hidden; background: var(--surface2); }
 .card-img img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.card-img img.fit, .detail-img img.fit { object-fit: contain; } /* some Naruto cards are landscape */
 .noimg { display: flex; align-items: center; justify-content: center; height: 100%; padding: 6px; text-align: center; font-size: 12px; color: var(--muted); }
 .badge { position: absolute; right: 4px; bottom: 4px; min-width: 24px; padding: 1px 6px; border-radius: 10px;
   background: var(--accent); color: var(--accent-text); font-size: 12px; font-weight: 700; text-align: center; }
@@ -91,6 +92,7 @@ input:focus-visible, select:focus-visible, .btn:focus-visible, button:focus-visi
 /* Detail */
 .detail-img { display: flex; justify-content: center; padding: 4px 0 12px; }
 .detail-img img, .detail-img .noimg { width: min(70vw, 300px); aspect-ratio: 63 / 88; height: auto; border-radius: 12px; background: var(--surface2); box-shadow: 0 10px 30px rgba(0,0,0,.35); }
+.photo-actions { display: flex; justify-content: center; margin-bottom: 12px; }
 .card-title { font-size: 26px; font-weight: 800; letter-spacing: -.02em; margin-bottom: 8px; }
 section { margin-top: 20px; }
 section h2 { font-size: 14px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin-bottom: 8px; }
@@ -145,6 +147,25 @@ section h2 { font-size: 14px; text-transform: uppercase; letter-spacing: .06em; 
 .file-btn input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; padding: 0; }
 .file-btn.disabled { opacity: .5; }
 @media (prefers-reduced-motion: reduce) { .scan-stage.reading .scan-guide { animation: none; } }
+
+.modes { margin: 0 0 8px; }
+.modes .game-pick { flex: 0 0 118px; }
+.modes .chip { flex: 1; padding: 0 8px; }
+.scan-stage.captured::after { content: ""; position: absolute; inset: 0; background: #fff; animation: flash .35s ease-out forwards; pointer-events: none; }
+@keyframes flash { from { opacity: .7; } to { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .scan-stage.captured::after { animation: none; opacity: 0; } .scan-stage.captured .scan-guide { border-color: var(--accent); } }
+
+/* Review list */
+.review-row { display: flex; gap: 12px; align-items: flex-start; }
+.review-row > .body { flex: 1; min-width: 0; display: grid; gap: 8px; }
+.review-row .pic { flex: 0 0 84px; }
+.review-row.unsure .pic { flex-basis: 108px; }
+.review-row .pic img { display: block; width: 100%; border-radius: 6px; }
+.review-title { font-weight: 700; overflow-wrap: anywhere; }
+.review-controls { display: grid; grid-template-columns: auto 1fr; gap: 8px; }
+.matches { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 4px; }
+.matches .tile { flex: 0 0 84px; }
+.find-photo { display: block; max-height: 34vh; max-width: 100%; margin: 0 auto; border-radius: 8px; }
 
 /* Settings */
 .panel { padding: 14px 2px 6px; border-bottom: 1px solid var(--line); }

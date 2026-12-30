@@ -1,5 +1,7 @@
 // Pure collection maths: value, sort, filter, merge, backup validation.
 // No I/O, no DOM, never mutates its inputs.
+import { cardGame, fold, gameOf, isGame } from './games.js';
+import { customCard } from './naruto.js';
 
 const VARIANTS = ['normal', 'holo', 'reverse', 'firstEdition'];
 const CONDITIONS = ['NM', 'LP', 'MP', 'HP', 'DMG'];
@@ -11,12 +13,32 @@ function getCard(cardsById, id) {
 
 const isPrice = (n) => typeof n === 'number' && Number.isFinite(n) && n > 0;
 
+const MAX_VALUE = 10_000_000;
+const isTyped = (n) => typeof n === 'number' && n >= 0 && n <= MAX_VALUE; // 0 is a real answer: "worth nothing"
+export const hasMyValue = (entry) => isTyped(entry?.myValue);
+
+// What one copy is worth: the owner's typed value, else the price of that exact version. Only Pokémon
+// falls back to another version's price; between Naruto versions the gap is too big to guess.
+export function copyValue(entry, card) {
+  if (hasMyValue(entry)) return entry.myValue;
+  const prices = card?.prices;
+  if (!entry || !prices) return 0;
+  let price = prices[entry.variant];
+  if (!isPrice(price) && gameOf(entry.cardId) === 'pokemon') price = Object.values(prices).find(isPrice);
+  return isPrice(price) ? price : 0;
+}
+
 export function entryValue(entry, card) {
-  if (!entry || !card || !card.prices) return 0;
-  const qty = Number.isFinite(entry.quantity) ? entry.quantity : 0;
-  let price = card.prices[entry.variant];
-  if (!isPrice(price)) price = Object.values(card.prices).find(isPrice);
-  return isPrice(price) ? price * qty : 0;
+  return Number.isFinite(entry?.quantity) ? copyValue(entry, card) * entry.quantity : 0;
+}
+
+// Typed price -> dollars; null when blank; undefined when it is not clearly a price ("12,50" could mean two things).
+export function parseMoney(input) {
+  const s = String(input ?? '').trim().replace(/^\$\s*/, '');
+  if (!String(input ?? '').trim()) return null;
+  if (!/^(\d+|\d{1,3}(,\d{3})+)?(\.\d{1,2})?$/.test(s) || !/\d/.test(s)) return undefined;
+  const n = Number(s.replace(/,/g, ''));
+  return isTyped(n) ? n : undefined;
 }
 
 export function totalValue(entries, cardsById) {
@@ -28,7 +50,7 @@ export function totalsByCurrency(entries, cardsById) {
   const sums = { USD: 0, EUR: 0 };
   for (const e of entries || []) {
     const card = getCard(cardsById, e.cardId);
-    sums[card?.currency === 'EUR' ? 'EUR' : 'USD'] += entryValue(e, card);
+    sums[card?.currency === 'EUR' && !hasMyValue(e) ? 'EUR' : 'USD'] += entryValue(e, card);
   }
   return sums;
 }
@@ -80,15 +102,16 @@ export function sortEntries(entries, cardsById, key) {
 }
 
 export function filterEntries(entries, cardsById, criteria) {
-  const { text: q, setId, type, rarity, folder } = criteria || {};
-  const needle = typeof q === 'string' ? q.trim().toLowerCase() : '';
+  const { text: q, game, setId, type, rarity, folder } = criteria || {};
+  const needle = typeof q === 'string' ? fold(q.trim()) : '';
   const needsCard = Boolean(needle || setId || type || rarity);
   return (entries || []).filter((e) => {
     if (folder !== undefined && folder !== null && (e.folder ?? null) !== folder) return false;
-    if (!needsCard) return true;
     const c = getCard(cardsById, e.cardId);
+    if (game && cardGame(e.cardId, c) !== game) return false;
+    if (!needsCard) return true;
     if (!c) return false;
-    if (needle && !text(c.name).toLowerCase().includes(needle)) return false;
+    if (needle && !fold(c.name).includes(needle)) return false;
     if (setId && c.setId !== setId) return false;
     if (type && !(Array.isArray(c.types) && c.types.includes(type))) return false;
     if (rarity && c.rarity !== rarity) return false;
@@ -96,19 +119,32 @@ export function filterEntries(entries, cardsById, criteria) {
   });
 }
 
+// Two different typed values keep stacks apart, so combining can never lose one.
 const sameStack = (a, b) =>
-  a.cardId === b.cardId && a.variant === b.variant && a.condition === b.condition
+  !(hasMyValue(a) && hasMyValue(b) && a.myValue !== b.myValue)
+  && a.cardId === b.cardId && a.variant === b.variant && a.condition === b.condition
   && (a.folder ?? null) === (b.folder ?? null);
 
 // First entry in the same stack as `entry` (card + variant + condition + folder; null/undefined folder alike).
-export function findStack(entries, entry) {
-  return (entries || []).find((e) => sameStack(e, entry));
+// A stack with the same typed value (or none, like this one) is preferred. With `exact` it is the only match:
+// used when editing, so a copy left without a value never silently takes on another stack's.
+export function findStack(entries, entry, { exact = false } = {}) {
+  const stacks = (entries || []).filter((e) => sameStack(e, entry));
+  const value = (e) => (hasMyValue(e) ? e.myValue : null);
+  return stacks.find((e) => value(e) === value(entry)) ?? (exact ? undefined : stacks[0]);
+}
+
+// `target` with the copies of `added` folded in, keeping whichever typed value exists.
+export function mergeStacks(target, added) {
+  const out = { ...target, quantity: target.quantity + added.quantity };
+  if (!hasMyValue(target) && hasMyValue(added)) out.myValue = added.myValue;
+  return out;
 }
 
 export function addOrMerge(entries, newEntry) {
   const out = (entries || []).map((e) => ({ ...e }));
-  const hit = out.find((e) => sameStack(e, newEntry));
-  if (hit) hit.quantity += newEntry.quantity;
+  const at = out.findIndex((e) => sameStack(e, newEntry));
+  if (at >= 0) out[at] = mergeStacks(out[at], newEntry);
   else out.push({ ...newEntry });
   return out;
 }
@@ -120,16 +156,26 @@ function entryError(e, i) {
   if (!Number.isInteger(e.quantity) || e.quantity < 1) return `${at} has an invalid quantity`;
   if (typeof e.entryId !== 'string' || !e.entryId) return `${at} has no entryId`;
   if (e.folder !== undefined && e.folder !== null && typeof e.folder !== 'string') return `${at} has an invalid folder`;
-  if (!VARIANTS.includes(e.variant)) return `${at} has an invalid variant`;
+  const variantOk = gameOf(e.cardId) === 'pokemon' ? VARIANTS.includes(e.variant) : text(e.variant).trim() !== '';
+  if (!variantOk) return `${at} has an invalid variant`;
   if (!CONDITIONS.includes(e.condition)) return `${at} has an invalid condition`;
+  if (e.myValue !== undefined && e.myValue !== null && !isTyped(e.myValue)) return `${at} has an invalid value`;
   return null;
+}
+
+const PHOTO = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/]+=*$/;
+
+// Rebuilds a hand-added card from its own few fields, so nothing unexpected in the file is kept.
+function readCustomCard(c) {
+  if (gameOf(c?.id) !== 'custom' || !isGame(c.game) || !text(c.name).trim()) return null;
+  return customCard({ uuid: c.id.slice('custom:'.length), game: c.game, name: c.name, number: c.number, setName: c.setName });
 }
 
 export function validateBackup(obj) {
   try {
     if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return { ok: false, error: 'Not a PokéBinder backup file' };
     if (obj.app !== 'pokebinder') return { ok: false, error: 'Not a PokéBinder backup file' };
-    if (obj.version !== 1) return { ok: false, error: 'Unsupported backup version' };
+    if (obj.version !== 1 && obj.version !== 2) return { ok: false, error: 'Unsupported backup version' };
     if (!Array.isArray(obj.entries)) return { ok: false, error: 'Backup has no entries list' };
     let folders = [];
     if (obj.folders !== undefined) {
@@ -142,7 +188,15 @@ export function validateBackup(obj) {
       const err = entryError(obj.entries[i], i);
       if (err) return { ok: false, error: err };
     }
-    return { ok: true, entries: obj.entries.map((e) => ({ ...e, folder: e.folder ?? null })), folders };
+    const { customCards: rawCards = [], photos: rawPhotos = [] } = obj.version === 2 ? obj : {};
+    if (!Array.isArray(rawCards) || !Array.isArray(rawPhotos)) return { ok: false, error: 'Backup cards or photos are invalid' };
+    const customCards = rawCards.map(readCustomCard);
+    if (customCards.includes(null)) return { ok: false, error: 'A hand-added card in the backup is invalid' };
+    if (!rawPhotos.every((p) => text(p?.id) && PHOTO.test(text(p.data)))) return { ok: false, error: 'A photo in the backup is invalid' };
+    return {
+      ok: true, entries: obj.entries.map((e) => ({ ...e, folder: e.folder ?? null })), folders,
+      customCards, photos: rawPhotos.map(({ id, data }) => ({ id, data })),
+    };
   } catch {
     return { ok: false, error: 'Backup could not be read' };
   }

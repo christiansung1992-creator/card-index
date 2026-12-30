@@ -4,10 +4,14 @@ import * as binder from './views/binder.js';
 import * as detail from './views/detail.js';
 import * as search from './views/search.js';
 import * as scan from './views/scan.js';
+import * as review from './views/review.js';
 import * as settings from './views/settings.js';
 import { listFolders, putFolder, listEntries, putEntry, putCachedCard, requestPersistence } from './store.js';
-import { getCard } from './tcgdex.js';
-import { findStack } from './collection.js';
+import { getCard } from './cards.js';
+import { findStack, mergeStacks } from './collection.js';
+import { cardGame } from './games.js';
+import { ownPhoto } from './photo.js';
+import './install.js'; // loaded early: Android announces the install prompt once, soon after launch
 
 export const VARIANT_LABELS = { normal: 'Normal', holo: 'Holo', reverse: 'Reverse holo', firstEdition: '1st Edition' };
 export const CONDITIONS = ['NM', 'LP', 'MP', 'HP', 'DMG'];
@@ -30,10 +34,14 @@ export function el(tag, attrs, ...children) {
   return node;
 }
 
-export const cardImageUrl = (image, size = 'low') => (image ? `${image}/${size}.webp` : null);
+// Pokémon images are a base path; Naruto images are { low, high } links.
+export const cardImageUrl = (image, size = 'low') => (typeof image === 'string' && image ? `${image}/${size}.webp` : image?.[size] ?? null);
 
-export function formatMoney(amount, currency) {
-  if (!(amount > 0)) return '—';
+// "N-547 · Set name". Pokémon search results carry no set name, only the id it is part of.
+export const cardLine = (c) => (c.facts || c.setName ? [c.number, c.setName].filter(Boolean).join(' · ') : `#${c.number} · ${c.id.split('-')[0]}`);
+
+export function formatMoney(amount, currency, none = '—') {
+  if (!(amount > 0)) return none;
   const n = amount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   return currency === 'EUR' ? `€${n} EUR` : `$${n}`;
 }
@@ -80,12 +88,13 @@ export function confirmDialog(message, confirmLabel = 'Confirm') {
     .then((v) => v === true);
 }
 
-// Grid tile: fixed 63:88 box so lazy-loading images never shift the layout.
-export function cardTile({ image, name, href, button, badge, caption, sub }) {
+// Grid tile: fixed 63:88 box so lazy-loading images never shift the layout. A card with no picture
+// shows your own photo of it (photoId = card id), else its name.
+export function cardTile({ image, photoId, name, href, button, badge, caption, sub }) {
   const url = cardImageUrl(image, 'low');
   const box = el('div', { class: 'card-img' },
-    url ? el('img', { src: url, alt: name || 'Card', loading: 'lazy', decoding: 'async', width: '63', height: '88' })
-      : el('span', { class: 'noimg', text: name || '?' }),
+    url ? el('img', { class: typeof image === 'object' ? 'fit' : '', src: url, alt: name || 'Card', loading: 'lazy', decoding: 'async', width: '63', height: '88' })
+      : ownPhoto(photoId, name),
     badge ? el('span', { class: 'badge', text: badge }) : null);
   const meta = [el('span', { class: 'tile-name', text: caption || '' }), sub ? el('span', { class: 'tile-sub', text: sub }) : null];
   return href ? el('a', { class: 'tile', href }, box, meta) : el('button', { class: 'tile', type: 'button', onclick: button }, box, meta);
@@ -128,7 +137,7 @@ export function folderPicker(folders, current) {
   };
 }
 
-function field(label, control) {
+export function field(label, control) {
   return el('label', { class: 'field' }, el('span', { class: 'field-label', text: label }), control);
 }
 
@@ -137,7 +146,7 @@ function field(label, control) {
 export async function saveNewEntry(entry) {
   try {
     const stack = findStack(await listEntries(), entry);
-    await putEntry(stack ? { ...stack, quantity: stack.quantity + entry.quantity } : entry);
+    await putEntry(stack ? mergeStacks(stack, entry) : entry);
     return true;
   } catch {
     toast('Could not save — please try again');
@@ -146,12 +155,13 @@ export async function saveNewEntry(entry) {
 }
 
 // Add-to-binder sheet. Resolves with a new Entry, or null if dismissed.
-export async function showConfirmSheet(card) {
+export async function showConfirmSheet(card, photo = null, quantity = 1) {
+  const versionLabel = cardGame(card.id, card) === 'pokemon' ? 'Variant' : 'Version';
   const folders = await listFolders();
   const variants = card.variants?.length ? card.variants : ['normal'];
   return openSheet('Add to binder', (close) => {
-    const qty = stepper(1);
-    const variant = el('select', { 'aria-label': 'Variant' },
+    const qty = stepper(quantity);
+    const variant = el('select', { 'aria-label': versionLabel },
       variants.map((v) => el('option', { value: v, text: VARIANT_LABELS[v] || v })));
     const condition = el('select', { 'aria-label': 'Condition' },
       CONDITIONS.map((c) => el('option', { value: c, text: c })));
@@ -168,13 +178,13 @@ export async function showConfirmSheet(card) {
         } catch { add.disabled = false; toast('Could not save folder'); }
       },
     });
-    const img = cardImageUrl(card.image);
+    const img = photo || cardImageUrl(card.image);
     return el('div', { class: 'sheet-body' },
       el('div', { class: 'sheet-card' },
         img ? el('img', { class: 'thumb', src: img, alt: '', width: '63', height: '88' }) : el('div', { class: 'thumb ph' }),
         el('div', {}, el('strong', { text: card.name }),
           el('div', { class: 'muted', text: [card.setName, card.number && `#${card.number}`].filter(Boolean).join(' · ') }))),
-      field('Quantity', qty.node), field('Variant', variant), field('Condition', condition), field('Folder', folder.node),
+      field('Quantity', qty.node), field(versionLabel, variant), field('Condition', condition), field('Folder', folder.node),
       el('div', { class: 'row gap' },
         el('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: () => close(null) }), add));
   });
@@ -236,6 +246,7 @@ const ROUTES = {
   search: (root) => search.render(root, {}),
   card: (root, { id }) => detail.render(root, { id }),
   scan: (root) => scan.render(root),
+  review: (root) => review.render(root),
   settings: (root) => settings.render(root),
 };
 
@@ -248,9 +259,10 @@ async function route() {
   const token = ++routeToken;
   teardown?.();
   teardown = null;
+  const tab = { card: 'binder', review: 'scan' }[name] ?? name;
   for (const a of document.querySelectorAll('#tabbar a')) {
-    a.classList.toggle('active', a.dataset.tab === (name === 'card' ? 'binder' : name));
-    a.toggleAttribute('aria-current', a.dataset.tab === (name === 'card' ? 'binder' : name));
+    a.classList.toggle('active', a.dataset.tab === tab);
+    a.toggleAttribute('aria-current', a.dataset.tab === tab);
   }
   // Each route renders into its own fresh container so a slow earlier render cannot clobber a later one.
   const root = el('div', { class: 'screen' });

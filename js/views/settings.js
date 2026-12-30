@@ -1,6 +1,9 @@
 // Settings view: JSON backup export/import, price refresh, install hint.
-import { listEntries, listFolders, putFolder, replaceEntries, getCachedCard, putCachedCard } from '../store.js';
-import { getCard } from '../tcgdex.js';
+import { listEntries, listFolders, importAll, allCachedCards, allPhotos, getCachedCard, putCachedCard } from '../store.js';
+import { getCard } from '../cards.js';
+import { gameOf } from '../games.js';
+import { loadList } from '../lists.js';
+import { install, isInstalled, onInstallable } from '../install.js';
 import { validateBackup, mergeBackup } from '../collection.js';
 import { el, toast, lookupErrorText } from '../app.js';
 
@@ -37,9 +40,10 @@ export function render(root) {
 
   async function doExport() {
     try {
-      const [entries, folders] = await Promise.all([listEntries(), listFolders()]);
+      const [entries, folders, cards, photos] = await Promise.all([listEntries(), listFolders(), allCachedCards(), allPhotos()]);
+      const customCards = [...cards.values()].filter((c) => gameOf(c.id) === 'custom'); // the lists can't bring these back
       const exportedAt = new Date().toISOString();
-      const data = { app: 'pokebinder', version: 1, exportedAt, entries, folders };
+      const data = { app: 'pokebinder', version: 2, exportedAt, entries, folders, customCards, photos };
       const json = JSON.stringify(data, null, 2);
       const name = `pokebinder-backup-${exportedAt.slice(0, 10)}.json`;
       const count = `${entries.length} entr${entries.length === 1 ? 'y' : 'ies'}`;
@@ -81,15 +85,14 @@ export function render(root) {
       const existing = await listEntries();
       merged = mergeBackup(existing, result.entries);
       added = merged.length - existing.length;
-      await replaceEntries(merged);
+      const folders = new Set([...result.folders, ...result.entries.map((e) => e.folder).filter(Boolean)]);
+      await importAll({ entries: merged, cards: result.customCards, photos: result.photos, folders });
     } catch {
       say(importStatus, 'Import failed — your existing data was not changed');
       return;
     }
     // From here the entries are saved; a failure below must not claim otherwise.
     try {
-      const folderNames = new Set([...result.folders, ...result.entries.map((e) => e.folder).filter(Boolean)]);
-      for (const name of folderNames) await putFolder(name);
       say(importStatus, `Imported ${added} new entr${added === 1 ? 'y' : 'ies'} (${result.entries.length - added} already present). Fetching card details…`);
       const ids = [...new Set(merged.map((e) => e.cardId))];
       const uncached = [];
@@ -98,7 +101,7 @@ export function render(root) {
       say(importStatus, `Imported ${added} new entr${added === 1 ? 'y' : 'ies'}.` + (failed.length
         ? ` ${failed.length} card${failed.length === 1 ? '' : 's'} could not be loaded (${failureReason(failed)}); use Refresh prices later.` : ''));
     } catch {
-      say(importStatus, `Imported ${added} new entr${added === 1 ? 'y' : 'ies'}, but saving folders or card details failed — use Refresh prices later.`);
+      say(importStatus, `Imported ${added} new entr${added === 1 ? 'y' : 'ies'}, but loading card details failed — use Refresh prices later.`);
     }
   }
 
@@ -113,9 +116,11 @@ export function render(root) {
       say(refreshStatus, `Refreshing 0/${ids.length}…`);
       const failed = await forEachLimited(ids, fetchAndCache, (d, n) => say(refreshStatus, `Refreshing ${d}/${n}…`));
       const ok = ids.length - failed.length;
+      const since = ids.some((id) => gameOf(id) === 'bandai') ? loadList.staleSince() : null;
       say(refreshStatus, `Refreshed ${ok} of ${ids.length} card${ids.length === 1 ? '' : 's'}.` + (failed.length
-        ? ` Skipped ${failed.length} (${failed.slice(0, 5).map((f) => f.id).join(', ')}${failed.length > 5 ? '…' : ''}) — ${failureReason(failed)}.` : ''));
-      if (!failed.length) toast('Prices refreshed');
+        ? ` Skipped ${failed.length} (${failed.slice(0, 5).map((f) => f.id).join(', ')}${failed.length > 5 ? '…' : ''}) — ${failureReason(failed)}.` : '')
+        + (since ? ` The Bandai list could not be updated: those prices are from ${new Date(since).toLocaleDateString()}.` : ''));
+      if (!failed.length && !since) toast('Prices refreshed');
     } catch {
       say(refreshStatus, 'Refresh failed — please try again');
     } finally {
@@ -134,19 +139,26 @@ export function render(root) {
   });
   const refreshBtn = el('button', { class: 'btn block', type: 'button', text: 'Refresh prices', onclick: () => doRefresh(refreshBtn) });
 
+  const installBtn = el('button', { class: 'btn primary block hidden', type: 'button', text: 'Install PokéBinder', onclick: () => install().catch(() => {}) });
+
   root.replaceChildren(
     el('header', { class: 'top' }, el('h1', { text: 'Settings' })),
     el('section', { class: 'panel' },
       el('h2', { text: 'Backup' }),
-      el('p', { class: 'muted', text: 'Your collection lives only on this phone. Export a backup file now and then; importing merges it with what is here and never deletes anything.' }),
+      el('p', { class: 'muted', text: 'Your collection lives only on this phone. Export a backup file now and then (it includes your photos and typed values); importing merges it with what is here and never deletes anything.' }),
       el('button', { class: 'btn primary block', type: 'button', text: 'Export backup', onclick: doExport }), exportStatus,
       el('label', { class: 'btn block file-btn' }, el('span', { text: 'Import backup' }), fileInput), importStatus),
     el('section', { class: 'panel' },
       el('h2', { text: 'Prices' }),
-      el('p', { class: 'muted', text: 'Re-fetch the latest card data and prices for every card you own.' }),
+      el('p', { class: 'muted', text: 'Re-fetch the latest card data and prices for every card you own. Bandai prices update once a day; Kayou and Mythos use the value you type.' }),
       refreshBtn, refreshStatus),
     el('section', { class: 'panel' },
       el('h2', { text: 'Install' }),
-      el('p', { class: 'muted', text: 'In Safari tap Share, then Add to Home Screen, to open PokéBinder like an app, even offline.' })));
-  return () => { alive = false; };
+      isInstalled() ? el('p', { class: 'muted', text: 'PokéBinder is installed on this phone.' }) : [
+        el('p', { class: 'muted', text: 'Install it to open PokéBinder like an app, even offline. Do this before adding cards: on iPhone the installed app keeps its own collection.' }),
+        installBtn,
+        el('p', { class: 'muted', text: 'iPhone: in Safari tap Share, then Add to Home Screen.' }),
+        el('p', { class: 'muted', text: 'Android: in Chrome tap the ⋮ menu, then Install app (or Add to Home screen).' })]));
+  const stopWatching = onInstallable((can) => installBtn.classList.toggle('hidden', !can));
+  return () => { alive = false; stopWatching(); };
 }

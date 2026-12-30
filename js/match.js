@@ -19,11 +19,8 @@ function letters(s) {
   return String(s ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z]/g, '');
 }
 
-// 0..1: how well cardName appears anywhere in text (approximate substring match, Sellers'
-// edit distance), ignoring case, accents, spaces and punctuation.
-export function nameSimilarity(cardName, text) {
-  const p = letters(cardName);
-  const t = letters(text);
+// 0..1: how well p appears anywhere in t (approximate substring match, Sellers' edit distance).
+export function substringScore(p, t) {
   if (!p || !t) return 0;
   let prev = new Array(t.length + 1).fill(0); // a match may start anywhere in the text
   for (let i = 1; i <= p.length; i++) {
@@ -35,6 +32,9 @@ export function nameSimilarity(cardName, text) {
   }
   return Math.max(0, 1 - Math.min(...prev) / p.length);
 }
+
+// The same for a card's name, ignoring case, accents, spaces and punctuation.
+export const nameSimilarity = (cardName, text) => substringScore(letters(cardName), letters(text));
 
 function bestNameScore(cardName, texts) {
   return texts.reduce((best, t) => Math.max(best, nameSimilarity(cardName, t)), 0);
@@ -71,7 +71,7 @@ function nearNumber(a, b) {
 
 // reading: { nameTexts: string[], numbers: [{ number, total, votes }] } (from scan.js readCard).
 // api: { searchCards, getSetTotals } (js/tcgdex.js). Search errors propagate to the caller.
-// Returns { cards: brief[] (0..MAX_SHOWN, best first; exactly 1 when confident), guess: name for the manual box }.
+// Returns { cards: brief[] (0..MAX_SHOWN, best first), guess: name for the manual box, sure: the one card is certain }.
 export async function findCards(reading, api) {
   const nameTexts = Array.isArray(reading?.nameTexts) ? reading.nameTexts.filter((t) => typeof t === 'string') : [];
   const numbers = (Array.isArray(reading?.numbers) ? reading.numbers : [])
@@ -119,9 +119,9 @@ export async function findCards(reading, api) {
     .sort((a, b) => b.score - a.score);
   const [top, second] = ranked;
   if (top && top.nameScore >= GOOD_NAME && top.numberScore >= 1 && (!second || top.score - second.score >= CLEAR_LEAD)) {
-    return { cards: [top.brief], guess };
+    return { cards: [top.brief], guess, sure: true };
   }
   const named = ranked.filter((e) => e.nameScore >= OK_NAME);
   const shown = named.length ? named : ranked.filter((e) => e.numberScore >= 1);
-  return { cards: shown.slice(0, MAX_SHOWN).map((e) => e.brief), guess };
+  return { cards: shown.slice(0, MAX_SHOWN).map((e) => e.brief), guess, sure: false };
 }

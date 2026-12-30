@@ -1,5 +1,6 @@
 // Camera + OCR plumbing for the Scan view. Browser-only (needs getUserMedia, canvas, Tesseract).
 import { voteNumbers } from './parse.js';
+import { THUMB } from './steady.js';
 
 const TESSERACT_URL = 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.esm.min.js';
 
@@ -32,7 +33,7 @@ function sourceSize(source) {
   return { w: source.videoWidth || source.naturalWidth || source.width, h: source.videoHeight || source.naturalHeight || source.height };
 }
 
-// Where text sits on a card, as fractions of the card (guide) rectangle. Same for every card.
+// Where text sits on a Pokémon card, as fractions of the card (guide) rectangle.
 // Name line, leaving out the HP on the right. Two slightly different crops: Tesseract's read of
 // stylised titles swings with the crop edge, so reading both is more robust than tuning one.
 const NAME_BOXES = [
@@ -47,6 +48,43 @@ const NUMBER_BOXES = [
 const NAME_CARD_HEIGHT = 1650;
 const NUMBER_CARD_HEIGHT = 3300;
 const NUMBER_WHITELIST = '0123456789/ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+// Per game: boxes to read, the size to read them at, and which cleaned-up copies to make of each box:
+// 'grey', 'binary' (black and white), 'white' (only near-white print kept, for white print on artwork).
+// Settings measured on official pictures, see docs/scan-test.md. A whitelist makes the reader force symbols
+// next to a Naruto number into digits, so only Pokémon has one.
+const PLAIN = ['grey', 'binary'];
+const REGIONS = {
+  pokemon: {
+    name: { boxes: NAME_BOXES, height: NAME_CARD_HEIGHT, looks: PLAIN },
+    number: { boxes: NUMBER_BOXES, height: NUMBER_CARD_HEIGHT, looks: PLAIN },
+    whitelist: NUMBER_WHITELIST,
+  },
+  bandai: {
+    // Middle panel; full-art cards print the name along the top.
+    name: { boxes: [{ x: 0.12, y: 0.61, w: 0.66, h: 0.13 }, { x: 0.16, y: 0, w: 0.66, h: 0.1 }], height: NAME_CARD_HEIGHT, looks: PLAIN },
+    number: { boxes: [{ x: 0.01, y: 0.955, w: 0.26, h: 0.045 }, { x: 0.035, y: 0.96, w: 0.125, h: 0.035 }], height: 2200, looks: PLAIN },
+    whitelist: '',
+  },
+  kayou: {
+    name: { boxes: [], height: NAME_CARD_HEIGHT, looks: PLAIN }, // placed differently on every design, often sideways
+    number: { boxes: [0, 0.32, 0.64].map((x) => ({ x, y: 0.925, w: 0.36, h: 0.065 })), height: 2000, looks: ['grey', 'white'], white: 150 },
+    whitelist: '',
+    // The common cards are landscape, so they lie sideways in the frame, and print a title above the code.
+    sideways: {
+      name: { boxes: [{ x: 0.01, y: 0.77, w: 0.5, h: 0.155 }], height: 1100, looks: ['grey'] },
+      number: { boxes: [{ x: 0.01, y: 0.9, w: 0.3, h: 0.07 }, { x: 0.33, y: 0.87, w: 0.26, h: 0.07 }], height: 1430, looks: ['grey', 'white'], white: 150 },
+    },
+  },
+  mythos: {
+    name: { boxes: [{ x: 0.15, y: 0.04, w: 0.7, h: 0.13 }], height: NAME_CARD_HEIGHT, looks: PLAIN },
+    number: { boxes: [{ x: 0.1, y: 0.935, w: 0.32, h: 0.05 }, { x: 0.03, y: 0.925, w: 0.42, h: 0.07 }], height: 1700, looks: ['white', 'grey'], white: 205 },
+    whitelist: '',
+    sideways: { // missions and places
+      name: { boxes: [{ x: 0.15, y: 0.75, w: 0.65, h: 0.11 }], height: 1100, looks: ['grey'] },
+      number: { boxes: [{ x: 0.03, y: 0.905, w: 0.24, h: 0.07 }], height: 1200, looks: ['white', 'grey'], white: 205 },
+    },
+  },
+};
 
 // Otsu threshold of a greyscale histogram.
 function otsu(hist, n) {
@@ -65,12 +103,12 @@ function otsu(hist, n) {
   return thr;
 }
 
-// Crops box (fractions of the guide), upscales to cardHeight, and returns two versions for OCR:
-// greyscale and Otsu-binarised. Both are flipped to dark-on-light when the crop is mostly dark.
-function cropVersions(source, g, box, cardHeight) {
+// Crops box (fractions of the guide), upscales so the card would be `height` tall, and returns one canvas per
+// look, all dark-on-light: grey and binary are flipped when the crop is mostly dark.
+function cropVersions(source, g, box, { height, looks, white }) {
   const sx = g.x + box.x * g.w; const sy = g.y + box.y * g.h;
   const sw = box.w * g.w; const sh = box.h * g.h;
-  const scale = Math.min(6, Math.max(1, cardHeight / g.h));
+  const scale = Math.min(6, Math.max(1, height / g.h));
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(1, Math.round(sw * scale));
   canvas.height = Math.max(1, Math.round(sh * scale));
@@ -104,23 +142,68 @@ function cropVersions(source, g, box, cardHeight) {
     c.getContext('2d').putImageData(out, 0, 0);
     return c;
   };
-  const versions = [
-    render((i) => (invertGrey ? 255 - grey[i] : grey[i])),
-    render((i) => ((grey[i] > thr) !== invertBinary ? 255 : 0)),
-  ];
+  const looksLike = {
+    grey: (i) => (invertGrey ? 255 - grey[i] : grey[i]),
+    binary: (i) => ((grey[i] > thr) !== invertBinary ? 255 : 0),
+    white: (i) => 255 - Math.max(0, Math.min(255, (Math.min(d[4 * i], d[4 * i + 1], d[4 * i + 2]) - white + 40) * 255 / 80)),
+  };
+  const versions = looks.map((look) => render(looksLike[look]));
   canvas.width = canvas.height = 0; // free the scratch bitmap now (iOS caps total canvas memory)
   return versions;
 }
 
+// The guide's part of the picture, turned a quarter to the left (-1) or right (1).
+function turned(source, g, way) {
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(g.h); canvas.height = Math.round(g.w);
+  const ctx = canvas.getContext('2d');
+  ctx.translate(canvas.width / 2, canvas.height / 2);
+  ctx.rotate(way * Math.PI / 2);
+  ctx.drawImage(source, g.x, g.y, g.w, g.h, -g.w / 2, -g.h / 2, g.w, g.h);
+  return canvas;
+}
+
 // guideRect is {x, y, w, h} in the source's own pixels (video frame or image), or omitted
-// to treat the whole source as the card.
-export function captureRegions(source, guideRect) {
+// to treat the whole source as the card. Returns the pictures to read, for readCard.
+export function captureRegions(source, guideRect, game = 'pokemon') {
   const { w, h } = sourceSize(source);
   const g = guideRect || { x: 0, y: 0, w, h };
-  return {
-    nameCanvases: NAME_BOXES.flatMap((box) => cropVersions(source, g, box, NAME_CARD_HEIGHT)),
-    numberCanvases: NUMBER_BOXES.flatMap((box) => cropVersions(source, g, box, NUMBER_CARD_HEIGHT)),
-  };
+  const { name, number, whitelist, sideways } = REGIONS[game];
+  const crop = (src, rect, part) => part.boxes.flatMap((box) => cropVersions(src, rect, box, part));
+  const groups = [{ names: crop(source, g, name), numbers: crop(source, g, number) }];
+  for (const way of sideways ? [1, -1] : []) {
+    const flat = turned(source, g, way);
+    const rect = { x: 0, y: 0, w: flat.width, h: flat.height };
+    groups.push({ names: crop(flat, rect, sideways.name), numbers: crop(flat, rect, sideways.number) });
+    flat.width = flat.height = 0;
+  }
+  return { groups, whitelist };
+}
+
+const CARD_HEIGHT = 1400; // tallest copy kept while a card waits to be read: more than a phone camera gives
+
+// The guide's part of the picture as its own canvas, so the camera can move on.
+export function copyCard(source, guideRect) {
+  const { w, h } = sourceSize(source);
+  const g = guideRect || { x: 0, y: 0, w, h };
+  const scale = Math.min(1, CARD_HEIGHT / g.h);
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(g.w * scale); canvas.height = Math.round(g.h * scale);
+  canvas.getContext('2d').drawImage(source, g.x, g.y, g.w, g.h, 0, 0, canvas.width, canvas.height);
+  return canvas;
+}
+
+// Tiny grey picture of the guide area, for js/steady.js.
+let tiny = null;
+export function thumbOf(source, g) {
+  if (!tiny) {
+    const canvas = Object.assign(document.createElement('canvas'), { width: THUMB.w, height: THUMB.h });
+    tiny = canvas.getContext('2d', { willReadFrequently: true });
+    tiny.imageSmoothingQuality = 'high';
+  }
+  tiny.drawImage(source, g.x, g.y, g.w, g.h, 0, 0, THUMB.w, THUMB.h);
+  const { data } = tiny.getImageData(0, 0, THUMB.w, THUMB.h);
+  return Uint8Array.from({ length: THUMB.w * THUMB.h }, (_, i) => (data[4 * i] * 299 + data[4 * i + 1] * 587 + data[4 * i + 2] * 114) / 1000);
 }
 
 let workerPromise = null;
@@ -135,35 +218,51 @@ export function getWorker() {
 }
 
 // Page segmentation: 6 = one block of text, 11 = sparse text. Each catches lines the other misses.
-const SEGMENTATIONS = ['6', '11'];
+const BLOCK = '6';
+const SPARSE = '11';
 
-async function recognizeAll(worker, canvases, whitelist) {
+async function recognizeAll(worker, canvases, psm, whitelist) {
   const texts = [];
-  for (const canvas of canvases) {
-    for (const psm of SEGMENTATIONS) {
-      await worker.setParameters({ tessedit_pageseg_mode: psm, tessedit_char_whitelist: whitelist });
-      texts.push((await worker.recognize(canvas)).data.text);
-    }
-  }
+  if (canvases.length) await worker.setParameters({ tessedit_pageseg_mode: psm, tessedit_char_whitelist: whitelist });
+  for (const canvas of canvases) texts.push((await worker.recognize(canvas)).data.text);
   return texts;
 }
 
-// OCRs the regions several ways. Returns { nameTexts, numbers } for js/match.js findCards:
-// every OCR text of the name area, and the number readings voted across all number passes.
-export async function readCard({ nameCanvases, numberCanvases }) {
+let lastRead = Promise.resolve(); // one reader, one card at a time: its settings are shared
+
+// OCRs the regions several ways. Returns { nameTexts, numberTexts, numbers }: every OCR text of the name and
+// number areas, and the "4/102" readings voted across all number passes (for js/match.js findCards).
+// With judge(reading) (async) it returns the judge's answer instead, asking after each round and
+// skipping the rest once that answer is `sure`.
+export function readCard(regions, judge) {
+  const run = lastRead.then(() => readNow(regions, judge));
+  lastRead = run.catch(() => {});
+  return run;
+}
+
+async function readNow({ groups, whitelist }, judge) {
+  const free = () => { for (const c of groups.flatMap((g) => [...g.names, ...g.numbers])) c.width = c.height = 0; };
   let worker;
   try {
     worker = await getWorker();
   } catch (err) {
-    for (const c of [...nameCanvases, ...numberCanvases]) c.width = c.height = 0;
+    free();
     throw Object.assign(new Error('Text reader could not be loaded'), { code: 'reader', cause: err });
   }
   try {
-    const nameTexts = await recognizeAll(worker, nameCanvases, '');
-    const numberTexts = await recognizeAll(worker, numberCanvases, NUMBER_WHITELIST);
-    return { nameTexts, numbers: voteNumbers(numberTexts) };
+    const nameTexts = []; const numberTexts = [];
+    let answer;
+    for (const [psm, group] of [BLOCK, SPARSE].flatMap((mode) => groups.map((g) => [mode, g]))) {
+      nameTexts.push(...await recognizeAll(worker, group.names, psm, ''));
+      numberTexts.push(...await recognizeAll(worker, group.numbers, psm, whitelist));
+      if (judge) {
+        answer = await judge({ nameTexts, numberTexts, numbers: voteNumbers(numberTexts) });
+        if (answer.sure) return answer;
+      }
+    }
+    return judge ? answer : { nameTexts, numberTexts, numbers: voteNumbers(numberTexts) };
   } finally {
-    for (const c of [...nameCanvases, ...numberCanvases]) c.width = c.height = 0;
+    free();
     await worker.setParameters({ tessedit_pageseg_mode: '3', tessedit_char_whitelist: '' }).catch(() => {});
   }
 }

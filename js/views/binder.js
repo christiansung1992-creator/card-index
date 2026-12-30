@@ -1,6 +1,7 @@
-// Binder view: owned-card grid with total value, sort, filters, folder chips and text search.
+// Binder view: owned-card grid with total value, sort, filters, game and folder chips, and text search.
 import { listEntries, allCachedCards, listFolders } from '../store.js';
-import { totalsByCurrency, entryValue, sortEntries, filterEntries } from '../collection.js';
+import { GAMES } from '../games.js';
+import { totalsByCurrency, copyValue, hasMyValue, sortEntries, filterEntries } from '../collection.js';
 import { el, cardTile, formatMoney, openSheet } from '../app.js';
 
 const SORTS = [
@@ -9,7 +10,7 @@ const SORTS = [
 ];
 
 // Survives navigating away and back within the session.
-const state = { sort: 'added', text: '', setId: '', type: '', rarity: '', folder: null };
+const state = { sort: 'added', text: '', game: null, setId: '', type: '', rarity: '', folder: null };
 
 const uniq = (xs) => [...new Set(xs.filter(Boolean))].sort((a, b) => a.localeCompare(b));
 
@@ -18,6 +19,7 @@ export async function render(root) {
 
   const header = el('header', { class: 'top' }, el('h1', { text: 'Binder' }));
   const total = el('div', { class: 'total' });
+  const games = el('div', { class: 'chips', role: 'group', 'aria-label': 'Games' });
   const chips = el('div', { class: 'chips', role: 'group', 'aria-label': 'Folders' });
   const grid = el('div', { class: 'grid' });
   const count = el('p', { class: 'muted status' });
@@ -31,12 +33,7 @@ export async function render(root) {
     return;
   }
 
-  // Filter options come from owned cards only.
-  const owned = entries.map((e) => cards.get(e.cardId)).filter(Boolean);
-  const setOpts = new Map(owned.map((c) => [c.setId, c.setName || c.setId]));
-  const typeOpts = uniq(owned.flatMap((c) => c.types || []));
-  const rarityOpts = uniq(owned.map((c) => c.rarity));
-  if (state.folder && !folders.includes(state.folder)) state.folder = null;
+    if (state.folder && !folders.includes(state.folder)) state.folder = null;
 
   const search = el('input', {
     type: 'search', placeholder: 'Search your cards', value: state.text, autocomplete: 'off', 'aria-label': 'Search your cards',
@@ -49,6 +46,11 @@ export async function render(root) {
   const activeFilters = () => [state.setId, state.type, state.rarity].filter(Boolean).length;
 
   function openFilters() {
+    // Filter options come from owned cards of the chosen game only.
+    const owned = filterEntries(entries, cards, { game: state.game }).map((e) => cards.get(e.cardId)).filter(Boolean);
+    const setOpts = new Map(owned.filter((c) => c.setId).map((c) => [c.setId, c.setName || c.setId]));
+    const typeOpts = uniq(owned.flatMap((c) => c.types || []));
+    const rarityOpts = uniq(owned.map((c) => c.rarity));
     openSheet('Filter', (close) => {
       const sel = (label, value, options, key) => el('label', { class: 'field' },
         el('span', { class: 'field-label', text: label }),
@@ -66,19 +68,24 @@ export async function render(root) {
   }
 
   function drawChips() {
-    const chip = (label, value) => el('button', {
-      class: `chip${state.folder === value ? ' on' : ''}`, type: 'button', text: label,
-      'aria-pressed': String(state.folder === value),
-      onclick: () => { state.folder = value; draw(); },
+    const chip = (label, on, pick) => el('button', {
+      class: `chip${on ? ' on' : ''}`, type: 'button', text: label, 'aria-pressed': String(on),
+      onclick: () => { pick(); draw(); },
     });
-    chips.replaceChildren(chip('All', null), ...folders.map((f) => chip(f, f)));
+    // Sets, types and rarities belong to one game, so switching game drops those filters.
+    const gameChip = (label, id) => chip(label, state.game === id, () => {
+      if (state.game !== id) Object.assign(state, { game: id, setId: '', type: '', rarity: '' });
+    });
+    games.replaceChildren(gameChip('All', null), ...GAMES.map((g) => gameChip(g.label, g.id)));
+    const folderChip = (label, value) => chip(label, state.folder === value, () => { state.folder = value; });
+    chips.replaceChildren(folderChip('All folders', null), ...folders.map((f) => folderChip(f, f)));
     chips.classList.toggle('hidden', !folders.length);
   }
 
   function draw() {
     const shown = sortEntries(filterEntries(entries, cards, state), cards, state.sort);
     const sums = totalsByCurrency(shown, cards);
-    const usd = formatMoney(sums.USD, 'USD') === '—' ? '$0.00' : formatMoney(sums.USD, 'USD');
+    const usd = formatMoney(sums.USD, 'USD', '$0.00');
     total.replaceChildren(
       el('span', { class: 'total-amt', text: sums.EUR > 0 ? `${usd} + ${formatMoney(sums.EUR, 'EUR')}` : usd }),
       el('span', { class: 'muted', text: `${shown.reduce((n, e) => n + e.quantity, 0)} cards` }));
@@ -87,16 +94,15 @@ export async function render(root) {
     drawChips();
     grid.replaceChildren(...shown.map((e) => {
       const c = cards.get(e.cardId);
-      const v = c ? entryValue(e, c) / (e.quantity || 1) : 0;
       return cardTile({
-        image: c?.image, name: c?.name, href: `#/card/${encodeURIComponent(e.cardId)}`,
+        image: c?.image, photoId: e.cardId, name: c?.name, href: `#/card/${encodeURIComponent(e.cardId)}`,
         badge: `×${e.quantity}`, caption: c?.name || 'Unknown card',
-        sub: v > 0 ? formatMoney(v, c.currency) : '—',
+        sub: hasMyValue(e) ? formatMoney(e.myValue, 'USD', '$0.00') : formatMoney(copyValue(e, c), c?.currency),
       });
     }));
   }
 
   root.replaceChildren(header, total, el('div', { class: 'toolbar' }, search),
-    el('div', { class: 'toolbar' }, sort, filterBtn), chips, count, grid);
+    el('div', { class: 'toolbar' }, sort, filterBtn), games, chips, count, grid);
   draw();
 }
